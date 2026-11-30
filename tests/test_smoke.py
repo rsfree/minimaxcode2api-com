@@ -157,6 +157,147 @@ def test_tool_roundtrip() -> None:
     assert payload["tool_choice"] == {"type": "auto"}
 
 
+def _tool_call(cid: str, name: str = "ping") -> dict:
+    return {"id": cid, "type": "function", "function": {"name": name, "arguments": "{}"}}
+
+
+def _blocks(payload: dict) -> list[tuple[str, str]]:
+    return [
+        (message["role"], block["type"])
+        for message in payload["messages"]
+        for block in message["content"]
+    ]
+
+
+def test_tool_history_folds_orphan_result() -> None:
+    """A tool result with no matching call must never reach the upstream.
+
+    Measured 2026-12-01: the upstream answers 400
+    ``tool result's tool id(call_nope) not found``; folding it into text is 200.
+    """
+    payload = build_anthropic_request(
+        {
+            "model": "MiniMax-M3",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "tool", "tool_call_id": "call_nope", "content": "sunny"},
+            ],
+        }
+    )
+    assert not any(kind == "tool_result" for _role, kind in _blocks(payload))
+    assert "sunny" in payload["messages"][-1]["content"][-1]["text"]
+
+
+def test_tool_history_drops_unclosed_call() -> None:
+    """A call without a result is rewritten as text, not projected as tool_use.
+
+    Measured 2026-12-01: the upstream answers 400
+    ``tool call result does not follow tool call``.
+    """
+    payload = build_anthropic_request(
+        {
+            "model": "MiniMax-M3",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": None, "tool_calls": [_tool_call("call_1")]},
+                {"role": "user", "content": "go on"},
+            ],
+        }
+    )
+    assert not any(kind == "tool_use" for _role, kind in _blocks(payload))
+    assert any("ping" in block.get("text", "") for block in payload["messages"][1]["content"])
+
+
+def test_tool_history_requires_a_complete_batch() -> None:
+    """One missing result invalidates the whole batch, so keep only closed calls.
+
+    Measured 2026-12-01: two tool_use with one result answers 400
+    ``tool call and result not match``; keeping the closed call alone is 200.
+    """
+    payload = build_anthropic_request(
+        {
+            "model": "MiniMax-M3",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [_tool_call("call_1", "ping"), _tool_call("call_2", "pong")],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "a"},
+                {"role": "user", "content": "go on"},
+            ],
+        }
+    )
+    tool_uses = [
+        block for message in payload["messages"]
+        for block in message["content"] if block["type"] == "tool_use"
+    ]
+    assert [block["id"] for block in tool_uses] == ["call_1"]
+    tool_results = [
+        block for message in payload["messages"]
+        for block in message["content"] if block["type"] == "tool_result"
+    ]
+    assert [block["tool_use_id"] for block in tool_results] == ["call_1"]
+
+
+def test_tool_history_folds_results_without_an_id() -> None:
+    """A result with an empty id is still a result; leaving it projects ''.
+
+    The call side used to fabricate ``toolu_<random>`` for a missing id, which
+    could never match the caller's own id and turned a recoverable history into
+    an orphan 400.
+    """
+    payload = build_anthropic_request(
+        {
+            "model": "MiniMax-M3",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"type": "function", "function": {"name": "ping", "arguments": "{}"}}],
+                },
+                {"role": "tool", "tool_call_id": "", "content": "x"},
+            ],
+        }
+    )
+    assert not any(kind in {"tool_use", "tool_result"} for _role, kind in _blocks(payload))
+
+
+def test_tool_history_leaves_healthy_history_alone() -> None:
+    from app.tool_history import repair
+
+    messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": None, "tool_calls": [_tool_call("call_1")]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "a"},
+        {"role": "user", "content": "next"},
+    ]
+    repaired, actions = repair(messages)
+    assert actions == []
+    assert repaired == messages
+    # Repairing an already-repaired history must be a no-op, or a client that
+    # retries the same body would keep appending notes.
+    assert repair(repaired)[1] == []
+
+
+def test_unsupported_tool_type_is_rejected() -> None:
+    """A tool this channel cannot express is a 400, never a silent drop."""
+    try:
+        build_anthropic_request(
+            {
+                "model": "MiniMax-M3",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "custom", "custom": {"name": "shell", "description": "run"}}],
+            }
+        )
+    except ConversionError as exc:
+        assert "custom" in str(exc)
+    else:  # pragma: no cover - the assertion above is the contract
+        raise AssertionError("unsupported tool type was silently dropped")
+
+
 def test_response_translation() -> None:
     payload = {
         "id": "msg_1",
@@ -3851,6 +3992,12 @@ def main() -> None:
         test_ark_image_endpoint_contract,
         test_system_and_text,
         test_tool_roundtrip,
+        test_tool_history_folds_orphan_result,
+        test_tool_history_drops_unclosed_call,
+        test_tool_history_requires_a_complete_batch,
+        test_tool_history_folds_results_without_an_id,
+        test_tool_history_leaves_healthy_history_alone,
+        test_unsupported_tool_type_is_rejected,
         test_response_translation,
         test_stream_translation,
         test_stream_usage_reads_input_from_message_delta,

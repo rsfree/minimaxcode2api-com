@@ -18,6 +18,7 @@ from typing import Any, AsyncIterator, Iterable
 
 from .catalog import DEFAULT_MODEL, get_model, resolve_model
 from .config import settings
+from .tool_history import repair as repair_tool_history
 
 log = logging.getLogger("minimax.convert")
 
@@ -333,21 +334,38 @@ def _system_text(messages: Iterable[dict]) -> list[dict]:
 
 
 def _convert_tools(tools: Any) -> list[dict]:
+    """Project OpenAI tool definitions onto Anthropic's ``tools`` array.
+
+    A tool this channel cannot express is a 400, not a silent drop. Dropping it
+    leaves the model without a capability the caller believes it granted, and
+    the resulting answers look like a model failure rather than a request one.
+    """
     converted: list[dict] = []
-    if not isinstance(tools, list):
+    if tools is None:
         return converted
-    for tool in tools:
+    if not isinstance(tools, list):
+        raise ConversionError("tools must be an array")
+
+    for index, tool in enumerate(tools):
         if not isinstance(tool, dict):
-            continue
-        function = tool.get("function") if tool.get("type") == "function" else tool
-        if not isinstance(function, dict) or not function.get("name"):
-            continue
+            raise ConversionError(f"tools[{index}] must be an object")
+        kind = tool.get("type")
+        function = tool.get("function") if kind == "function" else tool
+        if not isinstance(function, dict) or not isinstance(function.get("name"), str) or not function["name"]:
+            if kind and kind != "function":
+                raise ConversionError(
+                    f"tools[{index}] has unsupported type '{kind}'; "
+                    "this channel only accepts function tools"
+                )
+            raise ConversionError(f"tools[{index}] is missing function.name")
+        parameters = function.get("parameters")
+        if parameters is not None and not isinstance(parameters, dict):
+            raise ConversionError(f"tools[{index}].function.parameters must be an object")
         converted.append(
             {
                 "name": function["name"],
                 "description": function.get("description") or "",
-                "input_schema": function.get("parameters")
-                or {"type": "object", "properties": {}},
+                "input_schema": parameters or {"type": "object", "properties": {}},
             }
         )
     return converted
@@ -375,8 +393,16 @@ def build_anthropic_request(body: dict) -> dict:
     model = resolve_model(body.get("model"))
     catalog_model = get_model(model)
 
+    # Tool history is repaired before projection, not after: this upstream
+    # rejects an incomplete batch outright (orphan result, unclosed call, or a
+    # batch with only some results), and the fix has to happen while the
+    # original message roles are still visible.
+    history, repairs = repair_tool_history(body.get("messages") or [])
+    if repairs:
+        log.info("tool history repaired: %s", json.dumps(repairs, ensure_ascii=False))
+
     messages: list[dict] = []
-    for message in body.get("messages") or []:
+    for message in history:
         if not isinstance(message, dict):
             continue
         role = message.get("role")
@@ -412,7 +438,7 @@ def build_anthropic_request(body: dict) -> dict:
         "max_tokens": int(max_tokens),
     }
 
-    system = _system_text(body.get("messages") or [])
+    system = _system_text(history)
     if system:
         request["system"] = system
 

@@ -902,6 +902,24 @@ print(resp.choices[0].message.tool_calls[0].function)
 
 上游在流式 `message_start` 里把 `input_tokens` 置为 **0**（占位），真实值只出现在 `message_delta`。网关从后者补齐，因此流式请求的 `prompt_tokens` 不再为 0。
 
+#### 工具历史自愈
+
+客户端（尤其 agent CLI）在上下文压缩或工具中断后会留下不完整的历史。本通道的上游比 OpenAI 严格，**残缺的工具历史会被整段拒绝**，而不是忽略其中坏的那条：
+
+| 实测形态（2026-12-01） | 上游响应 | 网关处置 |
+|---|---|---|
+| 孤儿结果：`tool` 找不到对应调用 | `400 tool result's tool id(x) not found` | 折叠成 `user("(tool returned: …)")`，放到工具块之外 |
+| 未闭环调用：`tool_calls` 没有任何结果 | `400 tool call result does not follow tool call` | 从 `tool_calls` 移除，把调用事实写进 assistant 文本 |
+| 一批调用只有部分结果 | `400 tool call and result not match` | **只保留有结果的那几个**，其余同上降级 |
+| 调用缺 id / 同一 id 重复声明 | （投影后必然变成孤儿） | 降级为文本；不编造 id，编造的 id 配不上调用方的 `tool_call_id` |
+| 单请求超过 9 个调用 | 未实测上限 | 从最早的开始折叠，保留最近的 |
+
+不采用"补占位结果"：调用生成在 assistant 处，占位只能追加到消息末尾，会产出 `tool_use → user → tool_result`，上游照样拒绝。折叠成文本不丢语义，模型能准确复述。
+
+实测**不**被上游强制、因此网关不做改动：首条消息是 assistant、`temperature > 1`、`stop_sequences` 含空串、`tool_result` 顺序、空的 `tool_result.content`。
+
+工具定义无法投影时（如 `type: "custom"`）返回 `400`，不静默丢弃——丢掉工具会让模型缺少调用方以为已经给它的能力，故障会伪装成模型出错。
+
 ### 3.2 Anthropic 协议
 
 ```
