@@ -458,11 +458,31 @@ def build_anthropic_request(body: dict) -> dict:
 # ---------------------------------------------------------------------------
 # Anthropic -> OpenAI
 # ---------------------------------------------------------------------------
+def _prompt_tokens(usage: dict) -> tuple[int, int]:
+    """Total input tokens and the cache-hit share of them.
+
+    Anthropic splits input into three buckets, and ``input_tokens`` holds only
+    the fresh part: ``cache_read_input_tokens`` are cache hits and
+    ``cache_creation_input_tokens`` are cache writes, neither of which is
+    counted in ``input_tokens``. OpenAI's ``prompt_tokens`` is the whole input,
+    so all three are summed here while the cached share is surfaced separately
+    for a caller that discounts cache reads.
+
+    Measured on this channel 2026-12-01: a cached turn reports
+    ``input_tokens=80, cache_read_input_tokens=128``, and the same request sent
+    without streaming reports ``input_tokens=208`` — i.e. 80 alone is not the
+    input, 208 is.
+    """
+    fresh = int(usage.get("input_tokens") or 0)
+    cached = int(usage.get("cache_read_input_tokens") or 0)
+    written = int(usage.get("cache_creation_input_tokens") or 0)
+    return fresh + cached + written, cached
+
+
 def _usage(payload: dict) -> dict:
     usage = payload.get("usage") or {}
-    prompt = int(usage.get("input_tokens") or 0)
+    prompt, cached = _prompt_tokens(usage)
     completion = int(usage.get("output_tokens") or 0)
-    cached = int(usage.get("cache_read_input_tokens") or 0)
     details = {"cached_tokens": cached} if cached else {}
     return {
         "prompt_tokens": prompt,
@@ -646,6 +666,18 @@ async def stream_openai(
             if delta.get("stop_reason"):
                 finish = FINISH_REASONS.get(delta["stop_reason"], "stop")
             update = data.get("usage") or {}
+            # The real input count arrives here, not in message_start: this
+            # upstream sends a placeholder ``{"input_tokens": 0}`` on start and
+            # fills it in on the delta. Reading only output_tokens here meant
+            # every streamed call was recorded with prompt_tokens=0, which a
+            # downstream reseller reported as "input: 0".
+            if update.get("input_tokens") or update.get("cache_read_input_tokens"):
+                prompt, cached = _prompt_tokens(update)
+                # Never let a 0 from one frame erase a real count from another.
+                if prompt:
+                    usage["prompt_tokens"] = prompt
+                    if cached:
+                        usage["prompt_tokens_details"] = {"cached_tokens": cached}
             output_tokens = update.get("output_tokens")
             if output_tokens is not None:
                 usage["completion_tokens"] = int(output_tokens)

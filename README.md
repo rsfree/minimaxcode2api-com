@@ -891,6 +891,17 @@ print(resp.choices[0].message.tool_calls[0].function)
 
 思考内容在 `choices[0].message.reasoning_content`，和正文分开，不会污染 `content`。
 
+**`usage` 口径（流式与非流式一致）**：上游是 Anthropic 形状，输入被拆成三段，`prompt_tokens` 是三者之和：
+
+| `usage` 字段 | 来源 | 说明 |
+|---|---|---|
+| `prompt_tokens` | `input_tokens` + `cache_read_input_tokens` + `cache_creation_input_tokens` | OpenAI 的 `prompt_tokens` 是**总输入**，Anthropic 的 `input_tokens` 只是新增部分，两者不能直接等同 |
+| `completion_tokens` | `output_tokens` | 含思考 token |
+| `total_tokens` | 前两者相加 | |
+| `prompt_tokens_details.cached_tokens` | `cache_read_input_tokens` | 缓存命中的那部分，按需打折 |
+
+上游在流式 `message_start` 里把 `input_tokens` 置为 **0**（占位），真实值只出现在 `message_delta`。网关从后者补齐，因此流式请求的 `prompt_tokens` 不再为 0。
+
 ### 3.2 Anthropic 协议
 
 ```

@@ -176,9 +176,9 @@ def test_response_translation() -> None:
     assert choice["message"]["tool_calls"][0]["function"]["name"] == "ping"
     assert choice["finish_reason"] == "tool_calls"
     assert result["usage"] == {
-        "prompt_tokens": 11,
+        "prompt_tokens": 14,
         "completion_tokens": 7,
-        "total_tokens": 18,
+        "total_tokens": 21,
         "prompt_tokens_details": {"cached_tokens": 3},
     }
 
@@ -221,6 +221,52 @@ def test_stream_translation() -> None:
     final = chunks[-1]["choices"][0]
     assert final["finish_reason"] == "tool_calls"
     assert chunks[-1]["usage"]["completion_tokens"] == 2
+    # message_start carried input_tokens=5 and message_delta only output, so the
+    # start value must survive; a later frame must not blank it.
+    assert chunks[-1]["usage"]["prompt_tokens"] == 5
+
+
+def test_stream_usage_reads_input_from_message_delta() -> None:
+    """The upstream puts the real input count on message_delta, not message_start.
+
+    Measured 2026-12-01 on this channel: message_start is a placeholder
+    ``{"input_tokens": 0}`` and only message_delta carries the truth, split into
+    fresh input plus cache reads. Reading output_tokens alone is what made every
+    streamed request report ``prompt_tokens: 0`` to downstream resellers.
+    """
+
+    async def fake_events():
+        yield "message_start", {
+            "type": "message_start",
+            "message": {"model": "MiniMax-M3", "usage": {"input_tokens": 0, "output_tokens": 0}},
+        }
+        yield "message_delta", {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {
+                "input_tokens": 80,
+                "output_tokens": 64,
+                "cache_read_input_tokens": 128,
+                "output_tokens_details": {"thinking_tokens": 64},
+            },
+        }
+        yield "message_stop", {"type": "message_stop"}
+
+    async def run() -> dict:
+        chunks: list[dict] = []
+        async for line in stream_openai(fake_events(), "MiniMax-M3"):
+            if not line.startswith("data: ") or line.strip() == "data: [DONE]":
+                continue
+            chunks.append(json.loads(line[6:]))
+        return chunks[-1]["usage"]
+
+    usage = asyncio.run(run())
+    # 80 fresh + 128 cached = 208, which is exactly what the same request
+    # reports as input_tokens when sent without streaming.
+    assert usage["prompt_tokens"] == 208
+    assert usage["prompt_tokens_details"] == {"cached_tokens": 128}
+    assert usage["completion_tokens"] == 64
+    assert usage["total_tokens"] == 272
 
 
 def test_signin_panel() -> None:
@@ -3807,6 +3853,7 @@ def main() -> None:
         test_tool_roundtrip,
         test_response_translation,
         test_stream_translation,
+        test_stream_usage_reads_input_from_message_delta,
         test_signin_panel,
         test_signin_is_idempotent_per_local_day,
         test_checkin_lifts_a_park_only_when_the_claim_landed,
