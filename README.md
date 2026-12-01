@@ -60,7 +60,7 @@ M2 / M2.1 是真的下线了（`404 The model "MiniMax-M2" is no longer availabl
 | 场景 | 选它 | 原因 |
 |---|---|---|
 | 通用对话、写代码、长文档 | `MiniMax-M3.1-Flash` | 默认值，512K 上下文，思考强制开 |
-| 要低延迟 / 省钱 | `MiniMax-M3` + `"thinking":{"type":"disabled"}` | 唯一允许关思考的大上下文模型（M3.1-Flash 关掉会被上游 2013 拒绝） |
+| 要低延迟 / 省钱 | `MiniMax-M3` + `"thinking":{"type":"disabled"}` | 唯一能真正关掉思考的大上下文模型 |
 | 高并发小任务（分类、抽取） | `MiniMax-M2.5-highspeed` | 快，204K 够用 |
 | 看图 / 看视频 | `MiniMax-M3.1-Flash` 或 `MiniMax-M3` | 只有这两个收图，输入模态含 `video` |
 
@@ -927,6 +927,22 @@ POST /v1/messages
 ```
 
 模型输出的 `thinking` 块原样保留，所以 Claude Code、Cline 这类客户端能直接看到思考过程。
+
+### 思考开关在各模型上的真实行为
+
+`thinking.type=disabled` 和 `reasoning_effort=none` 都是"关掉思考"的表达，但只有 `switchable`
+的模型能真的关掉。`MiniMax-M3.1-Flash` 是 `forced_on`：上游对它回
+`400 requires adaptive thinking (2013)`。网关**不会把这种请求变成 400**——它把 `thinking`
+字段整个丢掉再发，实测这样能 200。
+
+| 模型 | 能力 | 请求关闭时 | 实际结果 |
+|---|---|---|---|
+| `MiniMax-M3.1-Flash` | forced_on | 字段被丢弃 | 200；但模型仍可能自行思考，无法保证纯文本 |
+| `MiniMax-M3` / `M2.5` / `M2.7` | switchable | 透传 `{"type":"disabled"}` | 200，只有 `text` 块 |
+
+**注意**：forced_on 模型上"关闭思考"只是尽力而为。要确定拿到不带思考的输出，请换
+`MiniMax-M3`。这一条是实测结论：同一形状的两次请求，M3.1-Flash 一次返回
+`["thinking","text"]`、一次只返回 `["text"]`。
 
 ```bash
 curl -s http://127.0.0.1:8080/v1/messages \

@@ -46,6 +46,10 @@ class CurlStartError(RuntimeError):
 def _base_args(url: str, headers: dict[str, str], timeout: float, proxy: str | None,
                content_type: str | None) -> list[str]:
     args = ["curl", "-sS", "-N", "-D", "-", "--http1.1", "-m", str(max(1, int(timeout)))]
+    # Suppress the 100-continue handshake: every body here is a whole
+    # conversation, so curl would otherwise add ``Expect: 100-continue`` and
+    # interleave a second header block with the real response.
+    args += ["-H", "Expect:"]
     if IS_WINDOWS:
         # Windows schannel checks revocation over the proxy and fails when the
         # CRL endpoint is unreachable; the handshake itself is still valid.
@@ -63,7 +67,16 @@ def _base_args(url: str, headers: dict[str, str], timeout: float, proxy: str | N
 
 
 async def _read_head(stream: asyncio.StreamReader) -> tuple[int, dict[str, str]]:
-    """Consume the status line and headers that ``-D -`` writes to stdout."""
+    """Consume the status line and headers that ``-D -`` writes to stdout.
+
+    ``-D -`` dumps *every* response block, and a POST body larger than a
+    kilobyte makes curl offer ``Expect: 100-continue`` — which is the common
+    case here, because this gateway sends whole conversations. The result is
+    two blocks: an interim ``100`` and the real answer. Returning at the first
+    block reported ``HTTP 100`` with the *real* response headers sitting in the
+    body, so a succeeded request looked like a channel fault: 2971 such rows
+    accumulated before this was spotted (2026-12-01).
+    """
     status = 0
     headers: dict[str, str] = {}
     while True:
@@ -75,6 +88,10 @@ async def _read_head(stream: asyncio.StreamReader) -> tuple[int, dict[str, str]]
             break
         line = raw.decode("iso-8859-1").rstrip("\r\n")
         if not line:
+            # End of a block. An interim (1xx) block is always followed by the
+            # final one, so only a final status may end the read.
+            if 100 <= status < 200:
+                continue
             break
         if line.startswith("HTTP/"):
             parts = line.split(" ", 2)

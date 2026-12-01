@@ -395,7 +395,7 @@ def media_error_response(exc: MediaError) -> JSONResponse:
         # The one status the taxonomy overrides: a content refusal is a bad
         # request, not a channel fault. Leaving it at 502 is what told callers
         # "upstream glitched, retry shortly" for a prompt that can never pass.
-        status = 400 if exc.decision.canonical == "content_policy_violation" else exc.status
+        status = channel_errors.outward_status(exc.decision, exc.status)
         body: dict[str, Any] = channel_errors.caller_error(
             exc.decision, status, exc.code, exc.tool
         )

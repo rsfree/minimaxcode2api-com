@@ -192,7 +192,7 @@ async def call_ex(
         metrics.record(
             f"mcp:{tool}", tool,
             account=account or getattr(exc, "account", "") or "-",
-            ok=False, status=exc.status,
+            ok=False, status=channel_errors.outward_status(decision, exc.status),
             latency_ms=(time.time() - started) * 1000,
             error=_logged(exc.message, decision),
         )
@@ -212,7 +212,8 @@ async def call_ex(
         # A business code on an HTTP 200 is still a failed call; the console
         # would otherwise show a 100% success rate while generation never works.
         metrics.record(
-            f"mcp:{tool}", tool, account=label, ok=False, status=_status_for(code),
+            f"mcp:{tool}", tool, account=label, ok=False,
+            status=channel_errors.outward_status(decision, _status_for(code)),
             latency_ms=(time.time() - started) * 1000, error=_logged(str(message), decision),
         )
         raise MediaError(
@@ -229,7 +230,8 @@ async def call_ex(
         decision = channel_errors.classify_tool(tool, 200, data, requested)
         delivered = len(successes) if isinstance(successes, list) else 0
         metrics.record(
-            f"mcp:{tool}", tool, account=label, ok=delivered > 0, status=200 if delivered else 502,
+            f"mcp:{tool}", tool, account=label, ok=delivered > 0,
+            status=200 if delivered else channel_errors.outward_status(decision, 502),
             latency_ms=(time.time() - started) * 1000,
             error=("partial: " if delivered else "") + _logged(_first_failure(failures), decision),
         )

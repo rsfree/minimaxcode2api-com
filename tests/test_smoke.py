@@ -169,6 +169,82 @@ def _blocks(payload: dict) -> list[tuple[str, str]]:
     ]
 
 
+def test_forced_on_model_never_sends_thinking_disabled() -> None:
+    """MiniMax-M3.1-Flash answers 400 to ``thinking.type=disabled``.
+
+    Measured 2026-12-01 on this channel: ``400 requires adaptive thinking
+    (2013)``, while omitting the field returns 200 with text-only content —
+    i.e. what the caller asked for. Before this, every client that sent
+    ``reasoning_effort: "none"`` was rejected: 3128 rows in 24 hours.
+    """
+    for body in ({"thinking": {"type": "disabled"}}, {"reasoning_effort": "none"}):
+        payload = build_anthropic_request(
+            {"model": "MiniMax-M3.1-Flash", "messages": [{"role": "user", "content": "hi"}], **body}
+        )
+        assert "thinking" not in payload, body
+
+    # A switchable model keeps honouring the request.
+    payload = build_anthropic_request(
+        {
+            "model": "MiniMax-M3",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "none",
+        }
+    )
+    assert payload["thinking"] == {"type": "disabled"}
+
+
+def test_media_model_is_rejected_on_the_chat_endpoint() -> None:
+    """'unknown model minimax-h3-image' from the upstream is a dead end.
+
+    The catalog knows the model, so the gateway can name the right endpoint
+    instead of forwarding a name the chat upstream has never heard of.
+    """
+    try:
+        build_anthropic_request(
+            {"model": "minimax-h3-image", "messages": [{"role": "user", "content": "hi"}]}
+        )
+    except ConversionError as exc:
+        assert "images/generations" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("an image model must not be forwarded to the chat upstream")
+
+
+def test_curl_header_read_skips_interim_continue() -> None:
+    """``-D -`` dumps the 100-continue block too; only the final status counts.
+
+    Returning at the interim block reported HTTP 100 with the real response
+    headers as the body, so succeeded requests were logged as channel faults
+    (2971 rows before 2026-12-01).
+    """
+    from app import curl_transport
+
+    async def read(data: bytes):
+        reader = asyncio.StreamReader()
+        reader.feed_data(data)
+        reader.feed_eof()
+        return await curl_transport._read_head(reader)
+
+    status, headers = asyncio.run(
+        read(
+            b"HTTP/1.1 100 Continue\r\n\r\n"
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}"
+        )
+    )
+    assert status == 200
+    assert headers["content-type"] == "application/json"
+
+    # Same shape, real failure: the 502 must survive instead of becoming 100.
+    status, _ = asyncio.run(
+        read(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 502 Bad Gateway\r\nContent-Length: 2\r\n\r\n{}")
+    )
+    assert status == 502
+
+    # No interim block at all still works.
+    status, _ = asyncio.run(read(b"HTTP/1.1 200 OK\r\nServer: alb\r\n\r\n{}"))
+    assert status == 200
+
+
 def test_tool_history_folds_orphan_result() -> None:
     """A tool result with no matching call must never reach the upstream.
 
@@ -3992,6 +4068,9 @@ def main() -> None:
         test_ark_image_endpoint_contract,
         test_system_and_text,
         test_tool_roundtrip,
+        test_forced_on_model_never_sends_thinking_disabled,
+        test_media_model_is_rejected_on_the_chat_endpoint,
+        test_curl_header_read_skips_interim_continue,
         test_tool_history_folds_orphan_result,
         test_tool_history_drops_unclosed_call,
         test_tool_history_requires_a_complete_batch,

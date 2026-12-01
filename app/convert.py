@@ -393,6 +393,19 @@ def build_anthropic_request(body: dict) -> dict:
     model = resolve_model(body.get("model"))
     catalog_model = get_model(model)
 
+    # A media model on the chat endpoint is forwarded to an upstream that has no
+    # idea what it is, so the caller reads "invalid params, unknown model
+    # 'minimax-h3-image'" and concludes the catalog is broken. Name the right
+    # endpoint instead. Unknown ids still pass through untouched: that is what
+    # keeps a newly released model usable without a gateway rebuild.
+    if catalog_model is not None and catalog_model.kind != "chat":
+        article = "an" if catalog_model.kind[0] in "aeiou" else "a"
+        raise ConversionError(
+            f"'{catalog_model.id}' is {article} {catalog_model.kind} model and cannot be used "
+            f"on /v1/chat/completions; POST to "
+            + ("/v1/images/generations" if catalog_model.kind == "image" else "/v1/videos/generations")
+        )
+
     # Tool history is repaired before projection, not after: this upstream
     # rejects an incomplete batch outright (orphan result, unclosed call, or a
     # batch with only some results), and the fix has to happen while the
@@ -463,15 +476,35 @@ def build_anthropic_request(body: dict) -> dict:
         if body.get("parallel_tool_calls") is False:
             request["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
 
+    # Thinking is switchable on most of the catalogue but *forced on* for
+    # MiniMax-M3.1-Flash, which answers a disabled request with
+    # ``400 requires adaptive thinking (2013)``. Measured 2026-12-01 on this
+    # channel: omitting the field entirely returns 200 and yields text-only
+    # content, i.e. exactly what "no thinking" means — while passing
+    # ``{"type": "disabled"}`` is a hard 400. So a caller asking to turn
+    # reasoning off gets the field dropped, not a rejected request.
+    switchable = getattr(catalog_model, "thinking", "switchable") != "forced_on"
+    wants_off = False
     thinking = body.get("thinking")
     if isinstance(thinking, dict):
-        request["thinking"] = thinking
+        if thinking.get("type") == "disabled":
+            wants_off = True
+        else:
+            request["thinking"] = thinking
     else:
         effort = body.get("reasoning_effort")
         if effort in {"low", "medium", "high"}:
             request["thinking"] = {"type": "enabled"}
         elif effort == "none":
-            request["thinking"] = {"type": "disabled"}
+            wants_off = True
+
+    if wants_off and switchable:
+        request["thinking"] = {"type": "disabled"}
+    elif wants_off:
+        log.info(
+            "model %s forces thinking on; dropping the disable request instead of "
+            "letting the upstream answer 400", model,
+        )
 
     if body.get("metadata") and isinstance(body["metadata"], dict):
         user_id = body["metadata"].get("user_id")

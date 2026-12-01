@@ -158,6 +158,22 @@ _VIDEO_MESSAGES = {
 }
 
 
+def outward_status(decision: ge.Decision | None, legacy_status: int) -> int:
+    """The HTTP status the caller actually receives.
+
+    Kept in one place because two writers need the same answer: the response
+    builder and the metrics row. They drifted once — a moderation refusal went
+    out as 400 while the log said 502, so the console reported a channel fault
+    for a request the caller had been told to fix (2026-12-01).
+    """
+    if decision is not None and getattr(decision, "canonical", "") == "content_policy_violation":
+        # A refusal is a bad request, not a channel fault. Leaving it at 502 is
+        # what told callers "upstream glitched, retry shortly" for a prompt that
+        # can never pass.
+        return 400
+    return legacy_status
+
+
 def caller_error(
     decision: ge.Decision,
     legacy_status: int,
